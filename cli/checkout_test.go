@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
 	"time"
 
 	"github.com/voska/vtexkit/cli/errfmt"
@@ -310,13 +310,21 @@ func TestCheckoutConfirmedOrderReportsTheStoresOwnStatus(t *testing.T) {
 	}
 }
 
+type checkoutTransport func(*http.Request) (*http.Response, error)
+
+func (f checkoutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
+	const timeout = -1
 	for _, tc := range []struct {
 		name       string
 		confirm    bool
 		dryRun     bool
 		card       bool
 		placeFails bool
+		failure    int
 		resetFails bool
 		stillFull  bool
 		readFails  bool
@@ -327,6 +335,12 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 		{name: "preview"},
 		{name: "dry run", confirm: true, dryRun: true},
 		{name: "placement rejected", confirm: true, placeFails: true, wantErr: true},
+		{name: "placement unavailable", confirm: true, failure: 503, wantErr: true},
+		{name: "placement rate limited", confirm: true, failure: 429, wantErr: true},
+		{name: "placement timeout", confirm: true, failure: timeout, wantErr: true},
+		{name: "gateway unavailable", confirm: true, card: true, failure: 503, wantReset: true, wantErr: true},
+		{name: "gateway rate limited", confirm: true, card: true, failure: 429, wantReset: true, wantErr: true},
+		{name: "gateway timeout", confirm: true, card: true, failure: timeout, wantReset: true, wantErr: true},
 		{name: "payment submission fails", confirm: true, card: true, wantReset: true, wantErr: true},
 		{name: "payment and reset fail", confirm: true, card: true, resetFails: true, wantReset: true, wantErr: true},
 		{name: "reset rejected", confirm: true, resetFails: true, wantReset: true, wantErr: true},
@@ -349,7 +363,10 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 						http.Error(w, "placement rejected", http.StatusBadRequest)
 						return
 					}
-					// No merchant: saved-card submission fails before any gateway call.
+					if tc.card && tc.failure != 0 {
+						_, _ = w.Write([]byte(`{"orderGroup":"1234","merchantTransactions":[{"id":"FR-1","transactionId":"tx-9"}]}`))
+						return
+					}
 					_, _ = w.Write([]byte(`{"orderGroup":"1234"}`))
 				case "/api/oms/user/orders/1234":
 					_, _ = w.Write([]byte(pendingPixOrder))
@@ -391,6 +408,30 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
+
+			// Only the fixture server may receive requests. Fail the selected
+			// POST at the transport boundary, simulating a deadline without waiting.
+			orig := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = orig })
+			failures := 0
+			http.DefaultTransport = checkoutTransport(func(r *http.Request) (*http.Response, error) {
+				target := "/api/checkout/pub/orderForm/OF/transaction"
+				if tc.card {
+					target = "/api/payments/pub/transactions/tx-9/payments"
+				}
+				if tc.failure != 0 && r.Method == http.MethodPost && r.URL.Path == target {
+					failures++
+					_ = r.Body.Close()
+					if tc.failure == timeout {
+						return nil, context.DeadlineExceeded
+					}
+					return &http.Response{StatusCode: tc.failure, Body: http.NoBody}, nil
+				}
+				if r.URL.Host != srv.Listener.Addr().String() {
+					return nil, fmt.Errorf("unexpected host %s", r.URL.Host)
+				}
+				return orig.RoundTrip(r)
+			})
 			g := testGlobals(t, store.Store{Name: "fr", Account: "fr", BaseURL: srv.URL}, &CLI{JSON: true})
 			g.PersistOrderFormID("OF")
 			cmd := &CheckoutRunCmd{Payment: "pix", Window: -1, Confirm: tc.confirm, DryRun: tc.dryRun}
@@ -405,13 +446,28 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 			if (resets == 1) != tc.wantReset || resets > 1 {
 				t.Errorf("cart resets = %d, wantReset %v", resets, tc.wantReset)
 			}
-			if tc.resetFails || tc.stillFull || tc.readFails {
-				var typed *errfmt.Error
-				if !errors.As(runErr, &typed) || typed.Code != errfmt.ExitDomain ||
-					!strings.Contains(runErr.Error(), "1234") || !strings.Contains(runErr.Error(), "Do not re-run checkout") {
-					t.Errorf("cleanup failure must identify the placed order and forbid checkout retry: %v", runErr)
+			if tc.failure != 0 {
+				if failures != 1 {
+					t.Errorf("failed requests = %d, want 1", failures)
 				}
-				if tc.card && typed != nil && (!strings.Contains(typed.Error(), "merchant name missing") || !strings.Contains(typed.Error(), "remove all items: HTTP 503")) {
+				if tc.card && items != "[]" || !tc.card && items != oneItem {
+					t.Errorf("unexpected cart after failure: %s", items)
+				}
+			}
+			if tc.failure != 0 || (tc.wantReset && tc.wantErr) {
+				var typed *errfmt.Error
+				if !errors.As(runErr, &typed) || typed.Code != errfmt.ExitDomain {
+					t.Fatalf("want exit 9, got %v", runErr)
+				}
+				lookup := "fr orders"
+				if tc.wantReset {
+					lookup += " 1234"
+				}
+				if !strings.Contains(typed.Message, lookup) || !strings.Contains(typed.Message, "Do not re-run checkout") ||
+					strings.Contains(typed.Error(), "retry later") || strings.Contains(typed.Error(), "deviceInfo") {
+					t.Errorf("unsafe checkout error: %v", typed)
+				}
+				if tc.card && tc.resetFails && (!strings.Contains(typed.Error(), "merchant name missing") || !strings.Contains(typed.Error(), "remove all items: HTTP 503")) {
 					t.Errorf("rendered CLI error must retain both failures: %v", typed)
 				}
 			}
