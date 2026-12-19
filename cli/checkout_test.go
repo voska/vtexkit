@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -520,19 +521,34 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 	}
 }
 
-func TestCheckoutOutputFailureIdentifiesSubmittedOrder(t *testing.T) {
-	g := testGlobals(t, store.Store{Name: "fr"}, &CLI{JSON: true})
-	client := reportClient(t, pendingPixOrder, http.StatusOK)
-	tx := &vtex.TransactionResult{OrderGroup: "1234"}
-	var err error
-	captureStdout(t, func() {
-		_ = os.Stdout.Close()
-		err = (&CheckoutRunCmd{}).report(g, client, tx, false, 15372)
-	})
-	var typed *errfmt.Error
-	if !errors.As(err, &typed) || typed.Code != errfmt.ExitDomain ||
-		!strings.Contains(typed.Message, "fr orders 1234") || !strings.Contains(typed.Message, "Do not re-run checkout") {
-		t.Fatalf("unsafe output error: %v", err)
+func TestCheckoutBrokenPipeIdentifiesSubmittedOrder(t *testing.T) {
+	if os.Getenv("VTEXKIT_TEST_BROKEN_PIPE") == "1" {
+		srv := confirmServer(t, pendingPixOrder)
+		g := testGlobals(t, store.Store{Name: "fr", Account: "fr", BaseURL: srv.URL}, &CLI{JSON: true})
+		err := (&CheckoutRunCmd{Payment: "pix", Window: -1, Confirm: true}).Run(g)
+		of, readErr := g.Client().GetOrderForm("OF")
+		if err == nil || readErr != nil || len(of.Items) != 0 {
+			t.Fatalf("checkout error = %v, cart = %v, read error = %v", err, of, readErr)
+		}
+		exit(g.CLI, err)
+	}
+
+	// SIGPIPE on descriptor 1 can terminate Go before Print returns.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	defer func() { _ = w.Close() }()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCheckoutBrokenPipeIdentifiesSubmittedOrder$")
+	cmd.Env = append(os.Environ(), "VTEXKIT_TEST_BROKEN_PIPE=1")
+	cmd.Stdout = w
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	var code *exec.ExitError
+	if err := cmd.Run(); !errors.As(err, &code) || code.ExitCode() != errfmt.ExitDomain ||
+		!strings.Contains(stderr.String(), "fr orders 1234") || !strings.Contains(stderr.String(), "Do not re-run checkout") {
+		t.Fatalf("unsafe output failure: %v, stderr = %s", err, stderr.String())
 	}
 }
 

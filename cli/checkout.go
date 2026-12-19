@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"os/signal"
 	"slices"
+	"syscall"
 
 	"github.com/voska/vtexkit/cli/errfmt"
 	"github.com/voska/vtexkit/cli/outfmt"
@@ -194,6 +197,12 @@ func (c *CheckoutRunCmd) Run(g *Globals) (runErr error) {
 	if !c.Confirm || c.DryRun {
 		return preview(g, of, c.Payment, useCard, card, total)
 	}
+
+	// A closed output pipe must return a write error instead of killing the
+	// process before it can clear the cart and report the submitted order.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
 
 	tx, err := client.PlaceOrder(of.OrderFormID, total)
 	if err != nil {
