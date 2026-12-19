@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/voska/vtexkit/money"
+	"github.com/voska/vtexkit/store"
 )
 
 type DeliveryWindow struct {
@@ -66,13 +67,26 @@ type rawWindow struct {
 // go through here.
 func windowKey(start, end string) string { return start + "|" + end }
 
-func (r rawWindow) toWindow(index int) DeliveryWindow {
-	start, _ := time.Parse(time.RFC3339, r.StartDateUtc)
-	end, _ := time.Parse(time.RFC3339, r.EndDateUtc)
+var brt = time.FixedZone("BRT", -3*60*60)
+
+func (c *Client) windowTime(raw string) time.Time {
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil || !c.store.Quirks.Has(store.DeliveryWindowsBRT) {
+		return t
+	}
+	if _, offset := t.Zone(); offset != 0 {
+		return t
+	}
+	// The clock fields already match the storefront. Assign the correct
+	// offset without moving the hour or crossing a calendar boundary.
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), brt)
+}
+
+func (c *Client) deliveryWindow(r rawWindow, index int) DeliveryWindow {
 	return DeliveryWindow{
 		Index:    index,
-		Start:    start,
-		End:      end,
+		Start:    c.windowTime(r.StartDateUtc),
+		End:      c.windowTime(r.EndDateUtc),
 		Price:    r.Price,
 		LisPrice: r.LisPrice,
 		Tax:      r.Tax,
@@ -121,7 +135,7 @@ func (c *Client) GetDeliveryWindows(orderFormID string) ([]DeliveryWindow, error
 					continue
 				}
 				seen[key] = true
-				windows = append(windows, dw.toWindow(len(windows)))
+				windows = append(windows, c.deliveryWindow(dw, len(windows)))
 			}
 		}
 	}
@@ -183,7 +197,7 @@ func (c *Client) Simulate(items []SimulationItemRequest, cep string) (*Simulatio
 				ShippingEstimate: sla.ShippingEstimate,
 			}
 			for i, dw := range sla.AvailableDeliveryWindows {
-				s.AvailableDeliveryWindows = append(s.AvailableDeliveryWindows, dw.toWindow(i))
+				s.AvailableDeliveryWindows = append(s.AvailableDeliveryWindows, c.deliveryWindow(dw, i))
 			}
 			info.SLAs = append(info.SLAs, s)
 		}
