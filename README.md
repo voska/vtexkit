@@ -99,6 +99,13 @@ when it is created and never refreshes it, so a cart created before an account h
 address can never complete a checkout. The library detects that and migrates the items to
 a usable cart.
 
+**Checkout retries can duplicate orders.** If the transaction response is lost,
+the CLI exits 9 and points to `orders`. A new order may take time to appear.
+Once the store returns an order ID, the CLI clears the submitted cart and checks
+that it is empty even if payment fails. If the items changed during payment,
+the CLI leaves them in place and warns you. On failure, use the `orders <id>`
+command in the error to check the order. Do not re-run checkout.
+
 ## Status
 
 Used in production by two CLIs. The API is not yet stable; expect breaking changes before

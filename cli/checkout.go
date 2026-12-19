@@ -3,6 +3,11 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
 
 	"github.com/voska/vtexkit/cli/errfmt"
 	"github.com/voska/vtexkit/cli/outfmt"
@@ -193,33 +198,38 @@ func (c *CheckoutRunCmd) Run(g *Globals) (runErr error) {
 		return preview(g, of, c.Payment, useCard, card, total)
 	}
 
+	// A closed output pipe must return a write error instead of killing the
+	// process before it can clear the cart and report the submitted order.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
+
 	tx, err := client.PlaceOrder(of.OrderFormID, total)
 	if err != nil {
-		return err
+		// A lost response to this POST does not imply the store rejected it.
+		var typed *errfmt.Error
+		if errors.As(err, &typed) && typed.Code != errfmt.ExitRateLimit && typed.Code != errfmt.ExitRetryable {
+			return err
+		}
+		return errfmt.Wrap(errfmt.ExitDomain, fmt.Sprintf(
+			"order submission is unverified. Do not re-run checkout. Check with: %s orders. "+
+				"A new order may take time to appear", g.Store.Name), checkoutDetail(err))
 	}
 	// An acknowledged order consumes this cart even if payment or settlement
 	// fails later. Keep previews and rejected placements untouched.
 	defer func() {
-		resetErr := client.RemoveAllItems(of.OrderFormID)
-		if resetErr == nil {
-			var cleared *vtex.OrderForm
-			cleared, resetErr = client.GetOrderForm(of.OrderFormID)
-			if resetErr == nil && len(cleared.Items) != 0 {
-				resetErr = fmt.Errorf("cart still contains %d item(s)", len(cleared.Items))
-			}
-		}
-		if resetErr != nil {
+		if resetErr := resetSubmittedCart(client, of); resetErr != nil {
 			runErr = errfmt.Wrap(errfmt.ExitDomain,
 				fmt.Sprintf("order %s was submitted, but cart reset is unverified. "+
 					"Do not re-run checkout. Check it with: %s orders %s; inspect the cart with: %s cart show",
-					tx.OrderGroup, g.Store.Name, tx.OrderGroup, g.Store.Name), errors.Join(runErr, resetErr))
+					tx.OrderGroup, g.Store.Name, tx.OrderGroup, g.Store.Name), errors.Join(runErr, checkoutDetail(resetErr)))
 		}
 	}()
 
 	if useCard {
 		outfmt.Hint("Processing card payment with %s %s...", card.PaymentSystemName, card.CardNumber)
 		if err := client.PayWithSavedCard(tx, card, c.CVV, total); err != nil {
-			return err
+			return submittedError(g, tx, "card payment is unverified", err)
 		}
 		if g.Store.Quirks.Has(store.GatewayCallback) {
 			if err := client.GatewayCallback(tx.OrderGroup); err != nil {
@@ -229,6 +239,63 @@ func (c *CheckoutRunCmd) Run(g *Globals) (runErr error) {
 	}
 
 	return c.report(g, client, tx, useCard, total)
+}
+
+// The cart may have changed while we waited for payment. Only clear the
+// submitted lines, and require an explicit empty list on the same form.
+func resetSubmittedCart(client *vtex.Client, submitted *vtex.OrderForm) error {
+	read := func() ([]vtex.OrderFormItem, error) {
+		form, err := client.GetOrderForm(submitted.OrderFormID)
+		if err != nil {
+			return nil, err
+		}
+		if form.OrderFormID == "" || form.OrderFormID != submitted.OrderFormID || form.Items == nil {
+			return nil, errors.New("store did not return the submitted cart and its items")
+		}
+		return form.Items, nil
+	}
+	items, err := read()
+	if err != nil || len(items) == 0 {
+		return err
+	}
+	if !slices.EqualFunc(items, submitted.Items, func(a, b vtex.OrderFormItem) bool {
+		return a.ID == b.ID && a.Seller == b.Seller && a.Quantity == b.Quantity
+	}) {
+		return errors.New("cart changed after submission, left it untouched")
+	}
+	if err := client.RemoveAllItems(submitted.OrderFormID); err != nil {
+		return err
+	}
+	items, err = read()
+	if err != nil {
+		return err
+	}
+	if len(items) != 0 {
+		return fmt.Errorf("cart still contains %d item(s)", len(items))
+	}
+	return nil
+}
+
+// Keep the order and recovery command in the top-level message in both
+// output modes. exit would otherwise select the gateway's own exit code.
+func submittedError(g *Globals, tx *vtex.TransactionResult, reason string, err error) error {
+	return errfmt.Wrap(errfmt.ExitDomain, fmt.Sprintf(
+		"order %s was submitted, but %s. Do not re-run checkout. Check it with: %s orders %s",
+		tx.OrderGroup, reason, g.Store.Name, tx.OrderGroup), checkoutDetail(err))
+}
+
+// Generic rate-limit errors suggest retrying, and transport errors include
+// the full gateway URL. Neither belongs in a checkout failure.
+func checkoutDetail(err error) error {
+	var typed *errfmt.Error
+	if errors.As(err, &typed) && typed.Code == errfmt.ExitRateLimit {
+		return errors.New("HTTP 429: rate limited")
+	}
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return requestErr.Err
+	}
+	return err
 }
 
 // report says what the store says about the order, never what this command
@@ -260,7 +327,7 @@ func (c *CheckoutRunCmd) report(g *Globals, client *vtex.Client, tx *vtex.Transa
 	if detail != nil {
 		status, authorized, tid = detail.Status, detail.Authorized, detail.TID
 	} else {
-		outfmt.Warn("could not read the order back: %v", err)
+		outfmt.Warn("could not read the order back: %v", checkoutDetail(err))
 	}
 
 	record := map[string]any{
@@ -276,7 +343,7 @@ func (c *CheckoutRunCmd) report(g *Globals, client *vtex.Client, tx *vtex.Transa
 
 	if g.Formatter().IsJSON() {
 		if printErr := g.Formatter().Print(record); printErr != nil {
-			return printErr
+			return submittedError(g, tx, "printing the order failed", printErr)
 		}
 	} else if authorized {
 		outfmt.Success("Order placed and payment authorized. ID: %s (%s, tid %s)",
