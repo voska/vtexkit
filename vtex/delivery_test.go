@@ -2,13 +2,83 @@ package vtex_test
 
 import (
 	"encoding/json"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/voska/vtexkit/money"
+	"github.com/voska/vtexkit/store"
 	"github.com/voska/vtexkit/vtex"
 )
+
+func TestGeneratedWindowTimestamps(t *testing.T) {
+	type pair struct {
+		Start string `json:"startDateUtc"`
+		End   string `json:"endDateUtc"`
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	stamp := func(precision int, zone string) string {
+		instant := time.Unix(rng.Int64N(1<<32), rng.Int64N(1e9)).UTC()
+		layout := "2006-01-02T15:04:05"
+		if precision > 0 {
+			layout += "." + strings.Repeat("0", precision)
+		}
+		return instant.Format(layout) + zone
+	}
+	var pairs []pair
+	zones := []string{"Z", "+00:00", "-00:00", "-03:00", "+05:45", "-09:30", "+14:00", "-00:01"}
+	for digits := range 10 {
+		for _, start := range zones {
+			for _, end := range zones {
+				pairs = append(pairs, pair{stamp(digits, start), stamp(9-digits, end)})
+			}
+		}
+	}
+	data, err := json.Marshal(pairs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"logisticsInfo":[{"slas":[{"availableDeliveryWindows":` + string(data) + `}]}]}`))
+	})
+	for _, quirks := range []store.Quirks{0, store.DeliveryWindowsBRT} {
+		s := c.Store()
+		s.Quirks = quirks
+		sim, err := vtex.New(s, "").Simulate(nil, "01310100")
+		if err != nil {
+			t.Fatal(err)
+		}
+		windows := sim.LogisticsInfo[0].SLAs[0].AvailableDeliveryWindows
+		if len(windows) != len(pairs) {
+			t.Fatalf("got %d windows, want %d", len(windows), len(pairs))
+		}
+		check := func(raw string, got time.Time) {
+			t.Helper()
+			want, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, offset := want.Zone()
+			if quirks != 0 && offset == 0 {
+				want = want.Add(3 * time.Hour)
+				offset = -3 * 60 * 60
+			}
+			if _, actual := got.Zone(); actual != offset || !got.Equal(want) {
+				t.Fatalf("quirks=%d input=%q got %v, want instant %v and offset %d", quirks, raw, got, want.UTC(), offset)
+			}
+		}
+		for i, p := range pairs {
+			w := windows[i]
+			if w.RawStart != p.Start || w.RawEnd != p.End {
+				t.Fatalf("quirks=%d input=%+v got raw %q and %q", quirks, p, w.RawStart, w.RawEnd)
+			}
+			check(p.Start, w.Start)
+			check(p.End, w.End)
+		}
+	}
+}
 
 func TestSimulateWorksUnauthenticated(t *testing.T) {
 	var gotBody struct {
@@ -152,5 +222,39 @@ func TestGetDeliveryWindowsEmptyWhenNoAddress(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Errorf("got %d windows, want none", len(got))
+	}
+}
+
+func TestWindowOffsetsAndRawTimestamps(t *testing.T) {
+	const start = "2026-12-18T11:00:00.123+00:00"
+	const end = "2026-12-18T12:00:59-03:00"
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"logisticsInfo":[{"slas":[{"availableDeliveryWindows":[
+			{"startDateUtc":"` + start + `","endDateUtc":"` + end + `"}
+		]}]}]}`))
+	})
+	for _, tc := range []struct {
+		quirks store.Quirks
+		want   string
+	}{
+		{0, "2026-12-18T11:00:00.123Z"},
+		{store.DeliveryWindowsBRT, "2026-12-18T11:00:00.123-03:00"},
+	} {
+		s := c.Store()
+		s.Quirks = tc.quirks
+		sim, err := vtex.New(s, "").Simulate(nil, "01310100")
+		if err != nil {
+			t.Fatal(err)
+		}
+		window := sim.LogisticsInfo[0].SLAs[0].AvailableDeliveryWindows[0]
+		if got := window.Start.Format(time.RFC3339Nano); got != tc.want {
+			t.Errorf("start = %s, want %s", got, tc.want)
+		}
+		if got := window.End.Format(time.RFC3339Nano); got != end {
+			t.Errorf("explicit offset changed to %s", got)
+		}
+		if window.RawStart != start || window.RawEnd != end {
+			t.Errorf("wire timestamps changed: %+v", window)
+		}
 	}
 }
