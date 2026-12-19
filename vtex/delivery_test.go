@@ -227,11 +227,11 @@ func TestGetDeliveryWindowsEmptyWhenNoAddress(t *testing.T) {
 
 func TestWindowOffsetsAndRawTimestamps(t *testing.T) {
 	const start = "2026-12-18T11:00:00.123+00:00"
-	const end = "2026-12-18T12:00:59-03:00"
+	const end = "2026-12-18T12:00:59-02:00"
 	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"logisticsInfo":[{"slas":[{"availableDeliveryWindows":[
+		_, _ = w.Write([]byte(`{"shippingData":{"logisticsInfo":[{"slas":[{"availableDeliveryWindows":[
 			{"startDateUtc":"` + start + `","endDateUtc":"` + end + `"}
-		]}]}]}`))
+		]}]}]}}`))
 	})
 	for _, tc := range []struct {
 		quirks store.Quirks
@@ -242,11 +242,14 @@ func TestWindowOffsetsAndRawTimestamps(t *testing.T) {
 	} {
 		s := c.Store()
 		s.Quirks = tc.quirks
-		sim, err := vtex.New(s, "").Simulate(nil, "01310100")
+		windows, err := vtex.New(s, "").GetDeliveryWindows("OF")
 		if err != nil {
 			t.Fatal(err)
 		}
-		window := sim.LogisticsInfo[0].SLAs[0].AvailableDeliveryWindows[0]
+		if len(windows) != 1 {
+			t.Fatalf("got %d windows, want 1", len(windows))
+		}
+		window := windows[0]
 		if got := window.Start.Format(time.RFC3339Nano); got != tc.want {
 			t.Errorf("start = %s, want %s", got, tc.want)
 		}
