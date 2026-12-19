@@ -153,6 +153,7 @@ func (c *StoreInfoCmd) Run(g *Globals) error {
 		"quirks": map[string]bool{
 			"clearSaleFingerprint": g.Store.Quirks.Has(store.ClearSaleFingerprint),
 			"gatewayCallback":      g.Store.Quirks.Has(store.GatewayCallback),
+			"deliveryWindowsBRT":   g.Store.Quirks.Has(store.DeliveryWindowsBRT),
 		},
 	}
 

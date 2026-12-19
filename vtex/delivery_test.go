@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/voska/vtexkit/money"
+	"github.com/voska/vtexkit/store"
 	"github.com/voska/vtexkit/vtex"
 )
 
@@ -152,5 +154,39 @@ func TestGetDeliveryWindowsEmptyWhenNoAddress(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Errorf("got %d windows, want none", len(got))
+	}
+}
+
+func TestWindowOffsetsAndRawTimestamps(t *testing.T) {
+	const start = "2026-12-18T11:00:00.123+00:00"
+	const end = "2026-12-18T12:00:59-03:00"
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"logisticsInfo":[{"slas":[{"availableDeliveryWindows":[
+			{"startDateUtc":"` + start + `","endDateUtc":"` + end + `"}
+		]}]}]}`))
+	})
+	for _, tc := range []struct {
+		quirks store.Quirks
+		want   string
+	}{
+		{0, "2026-12-18T11:00:00.123Z"},
+		{store.DeliveryWindowsBRT, "2026-12-18T11:00:00.123-03:00"},
+	} {
+		s := c.Store()
+		s.Quirks = tc.quirks
+		sim, err := vtex.New(s, "").Simulate(nil, "01310100")
+		if err != nil {
+			t.Fatal(err)
+		}
+		window := sim.LogisticsInfo[0].SLAs[0].AvailableDeliveryWindows[0]
+		if got := window.Start.Format(time.RFC3339Nano); got != tc.want {
+			t.Errorf("start = %s, want %s", got, tc.want)
+		}
+		if got := window.End.Format(time.RFC3339Nano); got != end {
+			t.Errorf("explicit offset changed to %s", got)
+		}
+		if window.RawStart != start || window.RawEnd != end {
+			t.Errorf("wire timestamps changed: %+v", window)
+		}
 	}
 }

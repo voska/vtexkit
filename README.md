@@ -14,13 +14,14 @@ public API at runtime — which login methods it accepts, which payment systems,
 seller stocks a SKU, which delivery SLAs exist. A store descriptor should carry only
 what genuinely cannot be discovered.
 
-A complete descriptor for a stock VTEX store:
+A store descriptor with Brasília delivery windows:
 
 ```go
 var Store = store.Store{
     Name:        "frescatto",
     DisplayName: "Frescatto",
     BaseURL:     "https://www.frescatto.com",
+    Quirks:      store.GatewayCallback | store.DeliveryWindowsBRT,
 }
 ```
 
@@ -46,6 +47,20 @@ var Store = store.Store{
     Quirks:   store.ClearSaleFingerprint,  // gateway needs a device fingerprint
 }
 ```
+
+## Delivery windows
+
+Some stores send Brasília wall-clock hours in `startDateUtc` and `endDateUtc`
+with a zero offset. Set `Quirks: store.DeliveryWindowsBRT` for these stores
+(combine with other quirks using `|`). Both `delivery windows` and
+`delivery simulate` then show the store date and time on any host. A window
+starting at `09:00:00+00:00` displays as `09:00` and its JSON `start` ends
+in `09:00:00-03:00`. The same rule applies to `end`. Consumers can parse these
+RFC 3339 values directly. Explicit nonzero offsets and the exact strings
+used to select a window at checkout are preserved.
+
+Leave this quirk unset for stores that send true UTC. JSON keeps the original
+instant and human output uses the host time zone.
 
 ## Packages
 
