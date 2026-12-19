@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -490,6 +491,22 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCheckoutOutputFailureIdentifiesSubmittedOrder(t *testing.T) {
+	g := testGlobals(t, store.Store{Name: "fr"}, &CLI{JSON: true})
+	client := reportClient(t, pendingPixOrder, http.StatusOK)
+	tx := &vtex.TransactionResult{OrderGroup: "1234"}
+	var err error
+	captureStdout(t, func() {
+		_ = os.Stdout.Close()
+		err = (&CheckoutRunCmd{}).report(g, client, tx, false, 15372)
+	})
+	var typed *errfmt.Error
+	if !errors.As(err, &typed) || typed.Code != errfmt.ExitDomain ||
+		!strings.Contains(typed.Message, "fr orders 1234") || !strings.Contains(typed.Message, "Do not re-run checkout") {
+		t.Fatalf("unsafe output error: %v", err)
 	}
 }
 

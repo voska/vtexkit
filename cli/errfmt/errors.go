@@ -18,7 +18,7 @@ const (
 	ExitForbidden = 6
 	ExitRateLimit = 7
 	ExitRetryable = 8
-	// ExitDomain reports that a store business rule refused the operation.
+	// ExitDomain reports a store refusal or a checkout requiring verification.
 	// zonasul v0.5.0 published this code as "cart below R$100 minimum";
 	// the number is preserved but the meaning is generalized, because a
 	// minimum order is meaningless for a store that has none.
@@ -83,7 +83,7 @@ func ExitCodeTable() []ExitCodeEntry {
 		{ExitForbidden, "forbidden", "Permission denied", false},
 		{ExitRateLimit, "rate_limited", "API rate limit exceeded", true},
 		{ExitRetryable, "retryable", "Transient error, safe to retry", true},
-		{ExitDomain, "domain_error", "Store business rule refused the operation", false},
+		{ExitDomain, "domain_error", "Store refused the operation or checkout needs verification", false},
 		{ExitConfig, "config_error", "Configuration error", false},
 	}
 }
