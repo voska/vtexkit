@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 
 	"github.com/voska/vtexkit/cli/errfmt"
 	"github.com/voska/vtexkit/cli/outfmt"
@@ -208,15 +209,7 @@ func (c *CheckoutRunCmd) Run(g *Globals) (runErr error) {
 	// An acknowledged order consumes this cart even if payment or settlement
 	// fails later. Keep previews and rejected placements untouched.
 	defer func() {
-		resetErr := client.RemoveAllItems(of.OrderFormID)
-		if resetErr == nil {
-			var cleared *vtex.OrderForm
-			cleared, resetErr = client.GetOrderForm(of.OrderFormID)
-			if resetErr == nil && len(cleared.Items) != 0 {
-				resetErr = fmt.Errorf("cart still contains %d item(s)", len(cleared.Items))
-			}
-		}
-		if resetErr != nil {
+		if resetErr := resetSubmittedCart(client, of); resetErr != nil {
 			runErr = errfmt.Wrap(errfmt.ExitDomain,
 				fmt.Sprintf("order %s was submitted, but cart reset is unverified. "+
 					"Do not re-run checkout. Check it with: %s orders %s; inspect the cart with: %s cart show",
@@ -237,6 +230,41 @@ func (c *CheckoutRunCmd) Run(g *Globals) (runErr error) {
 	}
 
 	return c.report(g, client, tx, useCard, total)
+}
+
+// The cart may have changed while we waited for payment. Only clear the
+// submitted lines, and require an explicit empty list on the same form.
+func resetSubmittedCart(client *vtex.Client, submitted *vtex.OrderForm) error {
+	read := func() ([]vtex.OrderFormItem, error) {
+		form, err := client.GetOrderForm(submitted.OrderFormID)
+		if err != nil {
+			return nil, err
+		}
+		if form.OrderFormID == "" || form.OrderFormID != submitted.OrderFormID || form.Items == nil {
+			return nil, errors.New("store did not return the submitted cart and its items")
+		}
+		return form.Items, nil
+	}
+	items, err := read()
+	if err != nil || len(items) == 0 {
+		return err
+	}
+	if !slices.EqualFunc(items, submitted.Items, func(a, b vtex.OrderFormItem) bool {
+		return a.ID == b.ID && a.Seller == b.Seller && a.Quantity == b.Quantity
+	}) {
+		return errors.New("cart changed after submission, left it untouched")
+	}
+	if err := client.RemoveAllItems(submitted.OrderFormID); err != nil {
+		return err
+	}
+	items, err = read()
+	if err != nil {
+		return err
+	}
+	if len(items) != 0 {
+		return fmt.Errorf("cart still contains %d item(s)", len(items))
+	}
+	return nil
 }
 
 // Keep the order and recovery command in the top-level message in both

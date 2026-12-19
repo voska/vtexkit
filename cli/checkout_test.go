@@ -329,6 +329,8 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 		resetFails bool
 		stillFull  bool
 		readFails  bool
+		readback   string
+		changed    bool
 		wantReset  bool
 		wantErr    bool
 	}{
@@ -349,6 +351,10 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 		{name: "payment and reset fail", confirm: true, card: true, resetFails: true, wantReset: true, wantErr: true},
 		{name: "reset rejected", confirm: true, resetFails: true, wantReset: true, wantErr: true},
 		{name: "reset did not empty cart", confirm: true, stillFull: true, wantReset: true, wantErr: true},
+		{name: "new cart items during checkout", confirm: true, changed: true, wantErr: true},
+		{name: "reset missing items", confirm: true, readback: `{"orderFormId":"OF"}`, wantReset: true, wantErr: true},
+		{name: "reset wrong cart", confirm: true, readback: `{"orderFormId":"OTHER","items":[]}`, wantReset: true, wantErr: true},
+		{name: "reset null", confirm: true, readback: `null`, wantReset: true, wantErr: true},
 		{name: "reset readback fails", confirm: true, readFails: true, wantReset: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -373,6 +379,9 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 					}
 					_, _ = w.Write([]byte(`{"orderGroup":"1234"}`))
 				case "/api/oms/user/orders/1234":
+					if tc.changed {
+						items = strings.TrimSuffix(items, "]") + `,{"id":"NEXT","quantity":1,"seller":"1"}]`
+					}
 					_, _ = w.Write([]byte(pendingPixOrder))
 				case "/api/checkout/pub/orderForm/OF/items/removeAll":
 					resets++
@@ -397,6 +406,10 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 					items = string(body)
 					fallthrough
 				case "/api/checkout/pub/orderForm/OF":
+					if tc.readback != "" && resets > 0 {
+						_, _ = w.Write([]byte(tc.readback))
+						return
+					}
 					if tc.readFails && resets > 0 {
 						http.Error(w, "read failed", http.StatusServiceUnavailable)
 						return
@@ -465,13 +478,16 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 					t.Errorf("unexpected cart after failure: %s", items)
 				}
 			}
-			if tc.failure != 0 || (tc.wantReset && tc.wantErr) {
+			if tc.changed && !strings.Contains(items, "NEXT") {
+				t.Error("checkout erased a later addition")
+			}
+			if tc.failure != 0 || tc.changed || (tc.wantReset && tc.wantErr) {
 				var typed *errfmt.Error
 				if !errors.As(runErr, &typed) || typed.Code != errfmt.ExitDomain {
 					t.Fatalf("want exit 9, got %v", runErr)
 				}
 				lookup := "fr orders"
-				if tc.wantReset {
+				if tc.wantReset || tc.changed {
 					lookup += " 1234"
 				}
 				if !strings.Contains(typed.Message, lookup) || !strings.Contains(typed.Message, "Do not re-run checkout") ||
