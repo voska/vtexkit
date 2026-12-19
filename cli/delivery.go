@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/voska/vtexkit/cli/errfmt"
+	"github.com/voska/vtexkit/store"
 	"github.com/voska/vtexkit/vtex"
 )
 
@@ -44,11 +45,15 @@ func printWindows(g *Globals, windows []vtex.DeliveryWindow, limit int) error {
 		if w.Price > 0 {
 			price = w.Price.String()
 		}
+		start, end := w.Start, w.End
+		if !g.Store.Quirks.Has(store.DeliveryWindowsBRT) {
+			start, end = start.Local(), end.Local()
+		}
 		fmt.Printf("%-4d %s  %s–%s  %s\n",
 			w.Index,
-			w.Start.Local().Format("Mon 02 Jan"),
-			w.Start.Local().Format("15:04"),
-			w.End.Local().Format("15:04"),
+			start.Format("Mon 02 Jan"),
+			start.Format("15:04"),
+			end.Format("15:04"),
 			price)
 	}
 	return nil

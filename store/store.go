@@ -42,6 +42,9 @@ const (
 	// GatewayCallback polls the checkout gatewayCallback endpoint after
 	// payment, retrying on HTTP 428 and 500.
 	GatewayCallback
+	// DeliveryWindowsBRT marks stores that tag Brasília wall-clock delivery
+	// windows with a zero UTC offset. Leave unset for true UTC instants.
+	DeliveryWindowsBRT
 )
 
 func (q Quirks) Has(other Quirks) bool { return q&other != 0 }
