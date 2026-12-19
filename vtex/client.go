@@ -85,6 +85,10 @@ func (c *Client) do(req *http.Request) ([]byte, error) {
 	return body, nil
 }
 
+// requestRejection distinguishes an explicit client error from an ambiguous
+// transport failure without changing the message or exit code of other calls.
+type requestRejection struct{ error }
+
 // httpError maps transport status to the CLI's stable exit codes so an agent
 // can tell a retryable failure from a permanent one without parsing text.
 func httpError(statusCode int, body string) error {
@@ -100,7 +104,11 @@ func httpError(statusCode int, body string) error {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return errfmt.Retryable(fmt.Sprintf("HTTP %d: upstream unavailable", statusCode))
 	default:
-		return fmt.Errorf("HTTP %d: %s", statusCode, body)
+		err := fmt.Errorf("HTTP %d: %s", statusCode, body)
+		if statusCode < 500 && statusCode != http.StatusRequestTimeout {
+			return &requestRejection{err}
+		}
+		return err
 	}
 }
 

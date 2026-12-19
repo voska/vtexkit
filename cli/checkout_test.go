@@ -324,7 +324,7 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 		confirm    bool
 		dryRun     bool
 		card       bool
-		placeFails bool
+		rejection  int
 		failure    int
 		resetFails bool
 		stillFull  bool
@@ -335,7 +335,10 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 		{name: "placed", confirm: true, wantReset: true},
 		{name: "preview"},
 		{name: "dry run", confirm: true, dryRun: true},
-		{name: "placement rejected", confirm: true, placeFails: true, wantErr: true},
+		{name: "placement rejected", confirm: true, rejection: 400, wantErr: true},
+		{name: "placement invalid", confirm: true, rejection: 422, wantErr: true},
+		{name: "placement server error", confirm: true, failure: 500, wantErr: true},
+		{name: "placement request timeout", confirm: true, failure: 408, wantErr: true},
 		{name: "placement unavailable", confirm: true, failure: 503, wantErr: true},
 		{name: "placement rate limited", confirm: true, failure: 429, wantErr: true},
 		{name: "placement timeout", confirm: true, failure: timeout, wantErr: true},
@@ -360,8 +363,8 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 					"/api/checkout/pub/orderForm/OF/attachments/paymentData":
 					_, _ = w.Write([]byte(`{}`))
 				case "/api/checkout/pub/orderForm/OF/transaction":
-					if tc.placeFails {
-						http.Error(w, "placement rejected", http.StatusBadRequest)
+					if tc.rejection != 0 {
+						http.Error(w, "placement rejected", tc.rejection)
 						return
 					}
 					if tc.card && tc.failure != 0 {
@@ -446,6 +449,13 @@ func TestCheckoutResetsOnlyAnAcceptedOrdersCart(t *testing.T) {
 			}
 			if (resets == 1) != tc.wantReset || resets > 1 {
 				t.Errorf("cart resets = %d, wantReset %v", resets, tc.wantReset)
+			}
+			if tc.rejection != 0 {
+				var typed *errfmt.Error
+				if (errors.As(runErr, &typed) && typed.Code != errfmt.ExitError) ||
+					!strings.Contains(runErr.Error(), "placement rejected") || strings.Contains(runErr.Error(), "unverified") {
+					t.Errorf("expected a definitive placement rejection, got %v", runErr)
+				}
 			}
 			if tc.failure != 0 {
 				if failures != 1 {

@@ -362,6 +362,9 @@ func (c *Client) PlaceOrder(orderFormID string, orderValue money.Centavos) (*Tra
 	path := fmt.Sprintf("/api/checkout/pub/orderForm/%s/transaction", orderFormID)
 	body, err := c.PostJSON(path, payload)
 	if err != nil {
+		if _, rejected := err.(*requestRejection); rejected {
+			return nil, errfmt.New(errfmt.ExitError, "place order: "+err.Error())
+		}
 		return nil, fmt.Errorf("place order: %w", err)
 	}
 
